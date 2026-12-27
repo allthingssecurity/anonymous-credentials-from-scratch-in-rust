@@ -1,8 +1,9 @@
-//! mukhota, chapter 4: proper keys.
+//! mukhota, chapter 5: two notes from one hand.
 
 mod board;
 mod keys;
 mod ring;
+mod vote;
 
 use board::{Outcome, hex, load, save};
 use std::env;
@@ -39,11 +40,57 @@ fn run(words: &[&str]) -> Outcome<()> {
             println!("{}: one of {n}", if good { "good" } else { "not good" });
         }
         ["measure"] => measure()?,
+        ["poll", poll] => {
+            save("poll.txt", poll)?;
+            save("votes.txt", "")?;
+            println!("on the board: {poll}");
+        }
+        ["vote", name, choice @ ("yes" | "no")] => {
+            let (poll, votes) = (load("poll.txt")?, load("votes.txt")?);
+            let secret_key = keys::secret(name)?;
+            let v = vote::vote(&poll, choice, &keys::ring()?, secret_key)?;
+            save("votes.txt", &(votes + &vote::write(&v)))?;
+            println!("a vote is in the box, with the tag {}", short(&v.tag));
+        }
+        ["count"] => count()?,
         _ => println!(
             "mukhota, one of us. Try:\n  key you\n  sign you \"Faked\"\n  \
-             check\n  measure"
+             check\n  measure\n  poll \"A green gate?\"\n  \
+             vote Ana yes\n  count"
         ),
     }
+    Ok(())
+}
+
+/// The first letters of a place. Enough to tell two apart on the screen.
+fn short(place: &keys::Place) -> String {
+    hex(&keys::bytes(place)[..4])
+}
+
+/// Count the votes. A vote counts if its chain closes and its tag is new.
+fn count() -> Outcome<()> {
+    let (poll, ring) = (load("poll.txt")?, keys::ring()?);
+    let mut seen = Vec::new();
+    let (mut yes, mut no) = (0, 0);
+    println!("{poll}");
+    for line in load("votes.txt")?.lines() {
+        let v = vote::read(line)?;
+        let result = if !vote::check(&poll, &ring, &v) {
+            "not good"
+        } else if seen.contains(&v.tag) {
+            "the same hand again, not counted"
+        } else {
+            seen.push(v.tag);
+            if v.choice == "yes" {
+                yes += 1
+            } else {
+                no += 1
+            }
+            "counted"
+        };
+        println!("  {} {}: {result}", short(&v.tag), v.choice);
+    }
+    println!("yes {yes}, no {no}");
     Ok(())
 }
 
