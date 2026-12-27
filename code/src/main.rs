@@ -1,4 +1,4 @@
-//! mukhota, chapter 8: the card in disguise.
+//! mukhota, chapter 9: show one fact.
 
 mod board;
 mod card;
@@ -70,23 +70,27 @@ fn run(words: &[&str]) -> Outcome<()> {
             save("gate.txt", &number)?;
             println!("the gate's number: {}", &number[..8]);
         }
-        ["show", name] => {
+        ["show", name, wanted @ ..] => {
             let card = Card::read(&load(&format!("{name}.card"))?)?;
-            let pass = show::show(&kind()?, &card, &load("gate.txt")?);
+            let pass = show::show(&kind()?, &card, wanted, &load("gate.txt")?);
             save("pass.txt", &pass.write())?;
-            println!("a pass, {} bytes of text", pass.write().len());
+            for (_, fact) in &pass.shown {
+                println!("a pass that shows: {fact}");
+            }
         }
         ["gate", "check"] => {
             let text = load("pass.txt")?;
             let pass = Pass::read(&text)?;
-            println!("{}", pass.facts.join(", "));
+            for (_, fact) in &pass.shown {
+                println!("{fact}");
+            }
             println!("the seal looks like {}", &seal_of(&text)[..8]);
             let good = show::is_good(&kind()?, &pass, &take("gate.txt")?);
             println!("{}", if good { "good" } else { "not good" });
         }
         _ => println!(
-            "mukhota, a card in disguise. Try:\n  office key\n  \
-             office card you 12 yes\n  gate ask\n  show you\n  gate check"
+            "mukhota, show one fact. Try:\n  office key\n  \
+             office card you 12 yes\n  gate ask\n  show you \"over 18\"\n  gate check"
         ),
     }
     Ok(())
