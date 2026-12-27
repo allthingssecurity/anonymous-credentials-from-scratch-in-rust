@@ -1,8 +1,10 @@
 //! Showing single facts at a door: BBS proofs, with a name for each door,
-//! and with a proof that the card is on this week's list.
+//! with a proof that the card is on this week's list, and with a lock
+//! that the committee can open.
 
 use crate::board::Outcome;
 use crate::card::{Card, Kind, Seal, steps};
+use crate::committee::Lock;
 use crate::pairs::{G1Affine, G2Affine, Number, Place, pairing};
 use crate::pairs::{bytes, hash, hash_to_place, number};
 use crate::pairs::{place, random, write_number, write_place};
@@ -25,12 +27,14 @@ pub struct Pass {
     proof: Proof,
 }
 
-/// The places of a pass: two disguises, and the name for this door.
+/// The places of a pass: two disguises, the name for this door, and for
+/// a complaint the locked card number.
 #[derive(Clone)]
 pub struct Parts {
     card: Disguise,
     slip: Disguise,
     pub name: Place,
+    pub lock: Option<Lock>,
 }
 
 impl Disguise {
@@ -161,16 +165,19 @@ pub struct Office {
 }
 
 /// What a door knows before you come: the office's keys, this week, and
-/// what the door itself has written.
+/// what the door itself has written. A complaint also has the key of the
+/// committee.
 pub struct Visit<'a> {
     pub office: &'a Office,
     pub week: &'a str,
     pub door: &'a str,
+    pub committee: Option<Place>,
 }
 
 impl Visit<'_> {
     /// All claims of a visit. Three secrets belong to the disguise of the
-    /// card, then come the hidden facts, then three for the slip.
+    /// card, then come the hidden facts, then three for the slip, and
+    /// last the turns of the lock.
     fn claims(&self, pass: &Parts, shown: &[(usize, Number)]) -> Vec<Claim> {
         let hidden = self.office.card.starts.len() - 1 - shown.len();
         let slots: Vec<usize> = (0..3 + hidden).collect();
@@ -183,6 +190,9 @@ impl Visit<'_> {
         claims.extend(pass.card.claims(&self.office.card, shown, &slots));
         claims.push(Claim { end: -pass.name, parts: vec![(OWN, door)] });
         claims.extend(pass.slip.claims(&self.office.slip, &week, &slip));
+        if let (Some(key), Some(lock)) = (&self.committee, &pass.lock) {
+            claims.extend(lock.claims(key, next + 3, CARD_NUMBER));
+        }
         claims
     }
 }
@@ -236,7 +246,12 @@ pub fn show(
     let (two, more) = Disguise::new(pack, slip, random(), random());
     secrets.extend(more);
 
-    let parts = Parts { card: one, slip: two, name };
+    let lock = visit.committee.map(|key| {
+        let turns = random();
+        secrets.push(turns);
+        Lock::new(&key, facts[1], turns)
+    });
+    let parts = Parts { card: one, slip: two, name, lock };
     let claims = visit.claims(&parts, &numbers(&shown));
     let ask = |places: &[Place]| ask(&claims, places, visit.door);
     let proof = prove(&claims, &secrets, ask);
@@ -253,9 +268,11 @@ pub fn is_good(visit: &Visit, pass: &Pass) -> bool {
     }
     let shown = numbers(&pass.shown);
     let claims = visit.claims(&pass.parts, &shown);
-    let secrets = 3 + facts - shown.len() + 3;
+    let locks = visit.committee.iter().count();
+    let secrets = 3 + facts - shown.len() + 3 + locks;
     let ask = |places: &[Place]| ask(&claims, places, visit.door);
-    pass.parts.card.is_sealed(&visit.office.card)
+    pass.parts.lock.iter().count() == locks
+        && pass.parts.card.is_sealed(&visit.office.card)
         && pass.parts.slip.is_sealed(&visit.office.slip)
         && check(&claims, secrets, &pass.proof, ask)
 }
@@ -271,7 +288,7 @@ impl Own {
 }
 
 impl Pass {
-    /// The pass as text: the shown facts, seven places, and the proof.
+    /// The pass as text: the shown facts, the places, and the proof.
     pub fn write(&self) -> String {
         let mut text = String::new();
         for (position, fact) in &self.shown {
@@ -283,6 +300,10 @@ impl Pass {
             for place in [&d.seal, &d.opened, &d.pack] {
                 text += &(write_place(place) + "\n");
             }
+        }
+        if let Some(lock) = &self.parts.lock {
+            let (a, b) = (write_place(&lock.steps), write_place(&lock.hidden));
+            text += &format!("lock {a} {b}\n");
         }
         text + &self.proof.write()
     }
@@ -296,14 +317,20 @@ impl Pass {
             let position = p.parse().map_err(|_| "not a position")?;
             shown.push((position, fact.to_string()));
         }
-        let mut lines = rest.lines();
+        let mut lines = rest.lines().peekable();
         let mut next = || place(lines.next().unwrap_or(""));
         let name = next()?;
         let mut disguise = || {
             let (seal, opened, pack) = (next()?, next()?, next()?);
             Ok::<_, String>(Disguise { seal, opened, pack })
         };
-        let parts = Parts { card: disguise()?, slip: disguise()?, name };
+        let (card, slip) = (disguise()?, disguise()?);
+        let line = lines.next_if(|line| line.starts_with("lock "));
+        let lock = match line.and_then(|line| line[5..].split_once(' ')) {
+            Some((a, b)) => Some(Lock { steps: place(a)?, hidden: place(b)? }),
+            None => None,
+        };
+        let parts = Parts { card, slip, name, lock };
         Ok(Pass { shown, parts, proof: Proof::read(lines)? })
     }
 }
@@ -347,7 +374,7 @@ mod tests {
 
     impl Yours {
         fn visit<'a>(&'a self, week: &'a str, door: &'a str) -> Visit<'a> {
-            Visit { office: &self.office, week, door }
+            Visit { office: &self.office, week, door, committee: None }
         }
 
         fn show(&self, door: &str, wanted: &[&str]) -> Pass {
@@ -480,6 +507,35 @@ mod tests {
         let pack = you.office.slip.pack(&facts);
         pass.parts.slip = Disguise::new(pack, &other, random(), random()).0;
         assert!(!you.lets_in("gym 1", &pass));
+    }
+
+    #[test]
+    fn a_complaint_holds_the_card_number_of_its_writer() {
+        use crate::committee::{card_place, half, open};
+        let you = yours();
+        let ((a, ana), (b, ben)) = (half(), half());
+        let key = ana.place + ben.place;
+        let committee = Some(key);
+        let door = "17 The lift is dirty";
+        let visit = Visit { committee, ..you.visit("week 1", door) };
+        let pass = show(&visit, &you.card, &you.slips[0], &you.own, &[]);
+        let pass = Pass::read(&pass.unwrap().write()).unwrap();
+        assert!(is_good(&visit, &pass));
+        let changed = Visit { door: "17 The lift is clean", ..visit };
+        assert!(!is_good(&changed, &pass));
+
+        let lock = pass.parts.lock.clone().unwrap();
+        let found = lock.hidden - open(a, &lock).place - open(b, &lock).place;
+        assert!(found == card_place(steps(b"card: 77")));
+
+        // Without the lock, or with the lock of somebody else's card.
+        let mut bad = pass.clone();
+        bad.parts.lock = None;
+        assert!(!is_good(&visit, &bad));
+        let other = steps(b"card: 78");
+        bad.parts.lock = Some(Lock::new(&key, other, random()));
+        assert!(!is_good(&visit, &bad));
+        assert!(!is_good(&you.visit("week 1", door), &pass));
     }
 
     #[test]

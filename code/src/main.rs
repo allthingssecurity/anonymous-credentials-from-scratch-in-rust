@@ -1,7 +1,8 @@
-//! mukhota, chapter 11: somebody moves out.
+//! mukhota, chapter 12: a complaint.
 
 mod board;
 mod card;
+mod committee;
 mod group;
 mod keys;
 mod pairs;
@@ -12,6 +13,8 @@ mod vote;
 
 use board::{Outcome, hex, load, save, take};
 use card::{Card, Kind, Seal};
+use committee::{Lock, Signed};
+use pairs::Place;
 use show::{Office, Own, Pass, Request, Visit};
 use std::env;
 
@@ -113,34 +116,49 @@ fn run(words: &[&str]) -> Outcome<()> {
             println!("the {door} asks with the number {}", &number[..8]);
         }
         ["show", name, wanted @ ..] => {
-            let card = Card::read(&load(&format!("{name}.card"))?)?;
-            let own = Own::read(&load(&format!("{name}.own"))?)?;
-            let (door, list) = (load("door.txt")?, load("list.txt")?);
-            let week = list.lines().next().unwrap_or("");
-            let slip = list
-                .lines()
-                .find_map(|line| line.strip_prefix(&card.facts[0]))
-                .ok_or(format!("this card is not on the list of {week}"))?;
-            let slip = Seal::read(slip.trim_start_matches(", "))?;
-            let office = &office()?;
-            let visit = Visit { office, week, door: &door };
-            let pass = show::show(&visit, &card, &slip, &own, wanted)?;
+            let pass = pass(name, wanted, &load("door.txt")?, None)?;
             save("pass.txt", &pass.write())?;
             println!("a pass is in the file pass.txt");
         }
         ["enter"] => enter()?,
+        ["complain", name, note] => {
+            // A door that nobody has visited before, for this note only.
+            let number = pairs::write_number(&pairs::random());
+            let door = format!("{number} {note}");
+            let pass = pass(name, &[], &door, Some(committee_key()?))?;
+            save("complaint.txt", &(door + "\n" + &pass.write()))?;
+            println!("a complaint is on the board");
+        }
+        ["read"] => {
+            let (note, _) = complaint()?;
+            println!("one of the residents writes: {note}");
+        }
+        ["committee", "key", member] => {
+            let (secret, half) = committee::half();
+            save(&format!("{member}.secret"), &pairs::write_number(&secret))?;
+            save(&format!("{member}.half"), &half.write())?;
+            println!("{member}'s half of the key is on the board");
+        }
+        ["committee", "open", member @ ("Ana" | "Ben")] => {
+            let secret = load(&format!("{member}.secret"))?;
+            let (note, lock) = complaint()?;
+            let opened = committee::open(pairs::number(&secret)?, &lock);
+            save(&format!("{member}.opened"), &opened.write())?;
+            println!("{member} turns a key for: {note}");
+        }
+        ["committee", "name"] => name()?,
         _ => println!(
-            "mukhota, somebody moves out. Try:
-  office key
-  own you
+            "mukhota, a complaint. Try:
+  committee key Ana
   \
-             office card you 12 yes
-  office week 1
-  ask gym
+             committee key Ben
+  complain you \"The lift is dirty\"
   \
-             show you \"over 18\"
-  enter
-  office leaves you"
+             read
+  committee open Ana
+  committee open Ben
+  \
+             committee name"
         ),
     }
     Ok(())
@@ -154,7 +172,8 @@ fn enter() -> Outcome<()> {
     for (_, fact) in &pass.shown {
         println!("{fact}");
     }
-    let visit = Visit { office: &office()?, week, door: &text };
+    let visit =
+        Visit { office: &office()?, week, door: &text, committee: None };
     if !show::is_good(&visit, &pass) {
         println!("not good");
         return Ok(());
@@ -170,5 +189,83 @@ fn enter() -> Outcome<()> {
         visitors += &(name + "\n");
         save(&file, &visitors)?;
     }
+    Ok(())
+}
+
+/// Make a pass, with the slip for the card from this week's list.
+fn pass(
+    name: &str,
+    wanted: &[&str],
+    door: &str,
+    committee: Option<Place>,
+) -> Outcome<Pass> {
+    let card = Card::read(&load(&format!("{name}.card"))?)?;
+    let own = Own::read(&load(&format!("{name}.own"))?)?;
+    let list = load("list.txt")?;
+    let week = list.lines().next().unwrap_or("");
+    let slip = list
+        .lines()
+        .find_map(|line| line.strip_prefix(&card.facts[0]))
+        .ok_or(format!("this card is not on the list of {week}"))?;
+    let slip = Seal::read(slip.trim_start_matches(", "))?;
+    let visit = Visit { office: &office()?, week, door, committee };
+    show::show(&visit, &card, &slip, &own, wanted)
+}
+
+/// The two members of the committee.
+const MEMBERS: [&str; 2] = ["Ana", "Ben"];
+
+/// A member's half of the key, from the board.
+fn half(member: &str) -> Outcome<Place> {
+    let half = Signed::read(&load(&format!("{member}.half"))?)?;
+    if !committee::half_is_good(&half) {
+        return Err(format!("{member}'s half is not good"));
+    }
+    Ok(half.place)
+}
+
+/// The key of the committee: both halves, one after the other.
+fn committee_key() -> Outcome<Place> {
+    Ok(half(MEMBERS[0])? + half(MEMBERS[1])?)
+}
+
+/// The complaint on the board, checked: its note, and its lock.
+fn complaint() -> Outcome<(String, Lock)> {
+    let (text, list) = (load("complaint.txt")?, load("list.txt")?);
+    let (door, pass) = text.split_once('\n').ok_or("not a complaint")?;
+    let pass = Pass::read(pass)?;
+    let week = list.lines().next().unwrap_or("");
+    let committee = Some(committee_key()?);
+    let visit = Visit { office: &office()?, week, door, committee };
+    let note = door.split_once(' ').ok_or("not a complaint")?.1;
+    match pass.parts.lock.clone() {
+        Some(lock) if show::is_good(&visit, &pass) => {
+            Ok((note.to_string(), lock))
+        }
+        _ => Err("this complaint is not good".into()),
+    }
+}
+
+/// Both members have turned their keys. Whose card is it?
+fn name() -> Outcome<()> {
+    let (note, lock) = complaint()?;
+    let mut place = lock.hidden;
+    for member in MEMBERS {
+        let opened = Signed::read(&load(&format!("{member}.opened"))?)?;
+        if !committee::opened_is_good(half(member)?, &lock, &opened) {
+            return Err(format!("{member} has not opened this lock"));
+        }
+        place -= opened.place;
+    }
+    let register = load("register.txt")?;
+    let line = register.lines().find(|line| {
+        let card = line.split(',').next().unwrap_or("");
+        committee::card_place(card::steps(card.as_bytes())) == place
+    });
+    println!("{note}");
+    println!(
+        "written with {}",
+        line.unwrap_or("a card that nobody knows")
+    );
     Ok(())
 }
