@@ -1,6 +1,7 @@
-//! mukhota, chapter 5: two notes from one hand.
+//! mukhota, chapter 6: a card with three facts.
 
 mod board;
+mod card;
 mod keys;
 mod ring;
 mod vote;
@@ -53,10 +54,31 @@ fn run(words: &[&str]) -> Outcome<()> {
             println!("a vote is in the box, with the tag {}", short(&v.tag));
         }
         ["count"] => count()?,
+        ["office", "key"] => {
+            save("office.secret", &hex(&keys::random().to_bytes()))?;
+            println!("the office has a secret key");
+        }
+        ["office", "card", name, flat, over_18 @ ("yes" | "no")] => {
+            let facts = vec![
+                format!("name: {name}"),
+                format!("flat: {flat}"),
+                format!("over 18: {over_18}"),
+            ];
+            let card = card::give(facts, keys::secret("office")?);
+            save(&format!("{name}.card"), &card::write(&card))?;
+            println!("a card for {name}, flat {flat}");
+        }
+        ["office", "check", name] => {
+            let card = card::read(&load(&format!("{name}.card"))?)?;
+            println!("{}", card.facts.join(", "));
+            let good = card::check(&card, keys::secret("office")?);
+            println!("{}", if good { "good" } else { "not good" });
+        }
         _ => println!(
-            "mukhota, one of us. Try:\n  key you\n  sign you \"Faked\"\n  \
+            "mukhota, a card from the office. Try:\n  key you\n  sign you \"Faked\"\n  \
              check\n  measure\n  poll \"A green gate?\"\n  \
-             vote Ana yes\n  count"
+             vote Ana yes\n  count\n  office key\n  \
+             office card you 12 yes\n  office check you"
         ),
     }
     Ok(())
