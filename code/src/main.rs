@@ -1,4 +1,4 @@
-//! mukhota, chapter 9: show one fact.
+//! mukhota, chapter 10: a name for each door.
 
 mod board;
 mod card;
@@ -12,11 +12,11 @@ mod vote;
 
 use board::{Outcome, hex, load, save, take};
 use card::{Card, Kind};
-use show::Pass;
+use show::{Own, Pass, Request};
 use std::env;
 
-/// How many facts a card has: name, flat, over 18.
-const FACTS: usize = 3;
+/// How many facts a card has: own secret, name, flat, over 18.
+const FACTS: usize = 4;
 
 fn main() {
     let words: Vec<String> = env::args().skip(1).collect();
@@ -48,6 +48,11 @@ fn run(words: &[&str]) -> Outcome<()> {
         }
         ["office", "card", name, flat, over_18 @ ("yes" | "no")] => {
             let secret = pairs::number(&load("office.secret")?)?;
+            let request = load(&format!("{name}.request"))?;
+            let request = Request::read(&request)?;
+            if !request.is_good(&kind()?) {
+                return Err("this request is not good".into());
+            }
             let facts = vec![
                 format!("name: {name}"),
                 format!("flat: {flat}"),
@@ -55,51 +60,66 @@ fn run(words: &[&str]) -> Outcome<()> {
             ];
             let numbers: Vec<_> =
                 facts.iter().map(|f| card::steps(f.as_bytes())).collect();
-            let seal = kind()?.give(&numbers, secret);
-            // Whoever gets a card checks it before they leave the office.
-            if !kind()?.check(&numbers, &seal) {
-                return Err(
-                    "the office's two keys don't belong together".into()
-                );
-            }
+            let seal = kind()?.give(Some(&request.place), &numbers, secret);
             save(&format!("{name}.card"), &Card { facts, seal }.write())?;
             println!("a card for {name}, flat {flat}");
         }
-        ["gate", "ask"] => {
+        ["own", name] => {
+            let own = Own(pairs::random());
+            let request = Request::new(&kind()?, &own);
+            save(&format!("{name}.own"), &own.write())?;
+            save(&format!("{name}.request"), &request.write())?;
+            println!("a secret for {name}, and a request for the office");
+        }
+        ["ask", door] if door.chars().all(char::is_alphanumeric) => {
             let number = pairs::write_number(&pairs::random());
-            save("gate.txt", &number)?;
-            println!("the gate's number: {}", &number[..8]);
+            save("door.txt", &format!("{door} {number}"))?;
+            println!("the {door} asks with the number {}", &number[..8]);
         }
         ["show", name, wanted @ ..] => {
             let card = Card::read(&load(&format!("{name}.card"))?)?;
-            let pass = show::show(&kind()?, &card, wanted, &load("gate.txt")?);
+            let own = Own::read(&load(&format!("{name}.own"))?)?;
+            let door = load("door.txt")?;
+            let pass = show::show(&kind()?, &card, &own, wanted, &door)?;
             save("pass.txt", &pass.write())?;
-            for (_, fact) in &pass.shown {
-                println!("a pass that shows: {fact}");
-            }
+            println!("a pass is in the file pass.txt");
         }
-        ["gate", "check"] => {
-            let text = load("pass.txt")?;
-            let pass = Pass::read(&text)?;
-            for (_, fact) in &pass.shown {
-                println!("{fact}");
-            }
-            println!("the seal looks like {}", &seal_of(&text)[..8]);
-            let good = show::is_good(&kind()?, &pass, &take("gate.txt")?);
-            println!("{}", if good { "good" } else { "not good" });
-        }
+        ["enter"] => enter()?,
         _ => println!(
-            "mukhota, show one fact. Try:\n  office key\n  \
-             office card you 12 yes\n  gate ask\n  show you \"over 18\"\n  gate check"
+            "mukhota, a name for each door. Try:
+  office key
+  own you
+  \
+             office card you 12 yes
+  ask gym
+  show you \"over 18\"
+  \
+             enter"
         ),
     }
     Ok(())
 }
 
-/// The first line below the facts of a pass: the disguised seal.
-fn seal_of(pass: &str) -> &str {
-    pass.lines()
-        .skip_while(|line| *line != "--")
-        .nth(1)
-        .unwrap_or("")
+/// The door checks the pass, and looks whether it knows the name.
+fn enter() -> Outcome<()> {
+    let (pass, text) = (Pass::read(&load("pass.txt")?)?, take("door.txt")?);
+    for (_, fact) in &pass.shown {
+        println!("{fact}");
+    }
+    if !show::is_good(&kind()?, &pass, &text) {
+        println!("not good");
+        return Ok(());
+    }
+    let door = text.split(' ').next().unwrap_or("");
+    let name = pairs::write_place(&pass.name);
+    let file = format!("{door}.visitors");
+    let mut visitors = load(&file).unwrap_or_default();
+    let known = visitors.lines().any(|line| line == name);
+    let word = if known { "welcome back" } else { "new here" };
+    println!("good. {word}, visitor {}", &name[..8]);
+    if !known {
+        visitors += &(name + "\n");
+        save(&file, &visitors)?;
+    }
+    Ok(())
 }

@@ -1,11 +1,10 @@
-//! Showing single facts at the gate: BBS proofs, as in version 16 of the
-//! draft draft-irtf-cfrg-bbs-signatures.
+//! Showing single facts at a door: BBS proofs, with a name for each door.
 
 use crate::board::Outcome;
 use crate::card::{Card, Kind, Seal, steps};
 use crate::pairs::{G1Affine, G2Affine, Number, Place, pairing};
-use crate::pairs::{bytes, hash, label, number_bytes};
-use crate::pairs::{place, random, write_place};
+use crate::pairs::{bytes, hash, hash_to_place, number};
+use crate::pairs::{place, random, write_number, write_place};
 use crate::proof::{Claim, Proof, check, prove};
 
 /// The disguised card: the seal, the seal after the office's steps, and
@@ -21,6 +20,7 @@ pub struct Disguise {
 #[derive(Clone)]
 pub struct Pass {
     pub shown: Vec<(usize, String)>,
+    pub name: Place,
     disguise: Disguise,
     proof: Proof,
 }
@@ -72,27 +72,87 @@ impl Disguise {
     }
 }
 
-/// The question, as the draft makes it (3.7.5).
-fn ask(
-    kind: &Kind,
-    shown: &[(usize, Number)],
-    disguise: &Disguise,
-    places: &[Place],
-    gate: &[u8],
-) -> Number {
-    let mut all = (shown.len() as u64).to_be_bytes().to_vec();
-    for (position, fact) in shown {
-        all.extend((*position as u64).to_be_bytes());
-        all.extend(number_bytes(fact));
-    }
-    for place in [&disguise.seal, &disguise.opened, &disguise.pack] {
-        all.extend(bytes(place));
+/// The question depends on all claims, on the places, and on what the
+/// door has written.
+fn ask(claims: &[Claim], places: &[Place], door: &str) -> Number {
+    let mut all = Vec::new();
+    for claim in claims {
+        all.push(claim.parts.len() as u8);
+        all.extend(bytes(&claim.end));
+        for (position, start) in &claim.parts {
+            all.push(*position as u8);
+            all.extend(bytes(start));
+        }
     }
     all.extend(places.iter().flat_map(bytes));
-    all.extend(number_bytes(&kind.about));
-    all.extend((gate.len() as u64).to_be_bytes());
-    all.extend(gate);
-    hash(&all, &label("H2S_"))
+    all.extend(door.as_bytes());
+    hash(&all, b"mukhota visit")
+}
+
+/// Your own secret. The office never sees it.
+pub struct Own(pub Number);
+
+/// What you hand to the office for a card: the start of the first fact,
+/// your secret steps further on, and a proof that you know the steps.
+pub struct Request {
+    pub place: Place,
+    proof: Proof,
+}
+
+impl Request {
+    fn claim(kind: &Kind, place: Place) -> [Claim; 1] {
+        [Claim { end: place, parts: vec![(0, kind.starts[1])] }]
+    }
+
+    pub fn new(kind: &Kind, own: &Own) -> Request {
+        let place = kind.starts[1] * own.0;
+        let claim = Request::claim(kind, place);
+        let proof =
+            prove(&claim, &[own.0], |places| ask(&claim, places, "request"));
+        Request { place, proof }
+    }
+
+    pub fn is_good(&self, kind: &Kind) -> bool {
+        let claim = Request::claim(kind, self.place);
+        check(&claim, 1, &self.proof, |places| {
+            ask(&claim, places, "request")
+        })
+    }
+
+    pub fn write(&self) -> String {
+        write_place(&self.place) + "\n" + &self.proof.write()
+    }
+
+    pub fn read(text: &str) -> Outcome<Request> {
+        let mut lines = text.lines();
+        let place = place(lines.next().unwrap_or(""))?;
+        Ok(Request { place, proof: Proof::read(lines)? })
+    }
+}
+
+/// Each door has a start of its own, from a hash of its name.
+fn door_start(door: &str) -> Place {
+    hash_to_place(door.as_bytes(), b"mukhota door")
+}
+
+/// The name of a door: the first word of what it has written.
+fn door_of(text: &str) -> &str {
+    text.split(' ').next().unwrap_or("")
+}
+
+/// All claims of a visit. The third says: "The name for this door is made
+/// with your own secret on the card."
+fn claims(
+    kind: &Kind,
+    disguise: &Disguise,
+    shown: &[(usize, Number)],
+    name: Place,
+    door: &str,
+) -> Vec<Claim> {
+    let mut claims = Vec::from(disguise.claims(kind, shown));
+    let start = door_start(door_of(door));
+    claims.push(Claim { end: -name, parts: vec![(3, start)] });
+    claims
 }
 
 /// The shown facts as numbers of steps.
@@ -103,52 +163,68 @@ fn numbers(shown: &[(usize, String)]) -> Vec<(usize, Number)> {
         .collect()
 }
 
-/// Show the facts whose names are in `wanted`, and hide the others.
-pub fn show(kind: &Kind, card: &Card, wanted: &[&str], gate: &str) -> Pass {
-    let facts = card.numbers();
+/// Show the facts whose names are in `wanted`, and hide the others. The
+/// own secret, at position 0, always stays hidden.
+pub fn show(
+    kind: &Kind,
+    card: &Card,
+    own: &Own,
+    wanted: &[&str],
+    door: &str,
+) -> Outcome<Pass> {
+    let facts = [vec![own.0], card.numbers()].concat();
+    if !kind.check(&facts, &card.seal) {
+        return Err("this card is not good".into());
+    }
     let mut shown = Vec::new();
-    let mut hidden = Vec::new();
-    for (position, fact) in card.facts.iter().enumerate() {
-        let name = fact.split(':').next().unwrap_or("");
-        if wanted.contains(&name) {
+    let mut hidden = vec![-own.0];
+    for (i, fact) in card.facts.iter().enumerate() {
+        let position = i + 1;
+        if wanted.contains(&fact.split(':').next().unwrap_or("")) {
             shown.push((position, fact.clone()));
         } else {
-            // The draft adds where chapter 2 takes away. The minus sign
-            // makes up for it.
             hidden.push(-facts[position]);
         }
     }
 
+    let name = door_start(door_of(door)) * own.0;
     let pack = kind.pack(&facts);
     let (disguise, mut secrets) =
         Disguise::new(pack, &card.seal, random(), random());
     secrets.extend(hidden);
-    let open = numbers(&shown);
-    let claims = disguise.claims(kind, &open);
-    let proof = prove(&claims, &secrets, |places| {
-        ask(kind, &open, &disguise, places, gate.as_bytes())
-    });
-    Pass { shown, disguise, proof }
+    let claims = claims(kind, &disguise, &numbers(&shown), name, door);
+    let proof = prove(&claims, &secrets, |places| ask(&claims, places, door));
+    Ok(Pass { shown, name, disguise, proof })
 }
 
-/// The gate checks a pass, with the office's public key.
-pub fn is_good(kind: &Kind, pass: &Pass, gate: &str) -> bool {
+/// The door checks a pass, with the office's public key.
+pub fn is_good(kind: &Kind, pass: &Pass, door: &str) -> bool {
     let facts = kind.starts.len() - 1;
     let in_order = pass.shown.windows(2).all(|two| two[0].0 < two[1].0);
-    if !in_order || pass.shown.iter().any(|(p, _)| *p >= facts) {
+    let known = |p: &usize| (1..facts).contains(p);
+    if !in_order || !pass.shown.iter().all(|(p, _)| known(p)) {
         return false;
     }
-    let open = numbers(&pass.shown);
-    let claims = pass.disguise.claims(kind, &open);
-    let secrets = 3 + facts - open.len();
+    let shown = numbers(&pass.shown);
+    let claims = claims(kind, &pass.disguise, &shown, pass.name, door);
     pass.disguise.is_sealed(kind)
-        && check(&claims, secrets, &pass.proof, |places| {
-            ask(kind, &open, &pass.disguise, places, gate.as_bytes())
+        && check(&claims, 3 + facts - shown.len(), &pass.proof, |places| {
+            ask(&claims, places, door)
         })
 }
 
+impl Own {
+    pub fn read(text: &str) -> Outcome<Own> {
+        Ok(Own(number(text)?))
+    }
+
+    pub fn write(&self) -> String {
+        write_number(&self.0)
+    }
+}
+
 impl Pass {
-    /// The pass as text: the shown facts, three places, and the proof.
+    /// The pass as text: the shown facts, four places, and the proof.
     pub fn write(&self) -> String {
         let mut text = String::new();
         for (position, fact) in &self.shown {
@@ -156,7 +232,7 @@ impl Pass {
         }
         text += "--\n";
         let d = &self.disguise;
-        for place in [&d.seal, &d.opened, &d.pack] {
+        for place in [&self.name, &d.seal, &d.opened, &d.pack] {
             text += &(write_place(place) + "\n");
         }
         text + &self.proof.write()
@@ -173,9 +249,10 @@ impl Pass {
         }
         let mut lines = rest.lines();
         let mut next = || place(lines.next().unwrap_or(""));
+        let name = next()?;
         let disguise =
             Disguise { seal: next()?, opened: next()?, pack: next()? };
-        Ok(Pass { shown, disguise, proof: Proof::read(lines)? })
+        Ok(Pass { shown, name, disguise, proof: Proof::read(lines)? })
     }
 }
 
@@ -183,16 +260,43 @@ impl Pass {
 mod tests {
     use super::*;
     use crate::card::tests::{draft_facts, draft_office};
-    use crate::pairs::{expand, wide, write_number};
+    use crate::pairs::{expand, label, number_bytes, wide};
     use crate::proof::prove_with;
 
-    fn yours() -> (Kind, Card) {
-        let (secret, kind) = draft_office(3);
+    /// Your card, made with a request, and your own secret.
+    fn yours() -> (Kind, Card, Own) {
+        let (secret, kind) = draft_office(4);
+        let own = Own(random());
+        let request = Request::new(&kind, &own);
+        assert!(request.is_good(&kind));
         let facts = ["name: you", "flat: 12", "over 18: yes"].map(String::from);
         let numbers: Vec<Number> =
             facts.iter().map(|f| steps(f.as_bytes())).collect();
-        let seal = kind.give(&numbers, secret);
-        (kind, Card { facts: facts.to_vec(), seal })
+        let seal = kind.give(Some(&request.place), &numbers, secret);
+        (kind, Card { facts: facts.to_vec(), seal }, own)
+    }
+
+    /// The question, as the draft makes it (3.7.5).
+    fn draft_ask(
+        kind: &Kind,
+        shown: &[(usize, Number)],
+        disguise: &Disguise,
+        places: &[Place],
+        gate: &[u8],
+    ) -> Number {
+        let mut all = (shown.len() as u64).to_be_bytes().to_vec();
+        for (position, fact) in shown {
+            all.extend((*position as u64).to_be_bytes());
+            all.extend(number_bytes(fact));
+        }
+        for place in [&disguise.seal, &disguise.opened, &disguise.pack] {
+            all.extend(bytes(place));
+        }
+        all.extend(places.iter().flat_map(bytes));
+        all.extend(number_bytes(&kind.about));
+        all.extend((gate.len() as u64).to_be_bytes());
+        all.extend(gate);
+        hash(&all, &label("H2S_"))
     }
 
     /// The draft's proofs, 8.3.5: with its random numbers, our program
@@ -206,7 +310,7 @@ mod tests {
         {
             let (secret, kind) = draft_office(count);
             let facts = &draft_facts()[..count];
-            let seal = kind.give(facts, secret);
+            let seal = kind.give(None, facts, secret);
             let open: Vec<(usize, Number)> =
                 shown.iter().map(|p| (*p, facts[*p])).collect();
             let hidden = (0..count).filter(|p| !shown.contains(p));
@@ -230,7 +334,8 @@ mod tests {
                 Disguise::new(kind.pack(facts), &seal, random[0], random[1]);
             secrets.extend(hidden.map(|p| -facts[p]));
             let claims = d.claims(&kind, &open);
-            let asks = |places: &[Place]| ask(&kind, &open, &d, places, &gate);
+            let asks =
+                |places: &[Place]| draft_ask(&kind, &open, &d, places, &gate);
             let proof = prove_with(&claims, &secrets, &random[2..], asks);
 
             let mut text: String =
@@ -247,31 +352,53 @@ mod tests {
 
     #[test]
     fn a_pass_shows_one_fact_and_no_other() {
-        let (kind, card) = yours();
+        let (kind, card, own) = yours();
         for wanted in [vec![], vec!["over 18"], vec!["flat", "over 18"]] {
-            let pass = show(&kind, &card, &wanted, "1");
+            let pass = show(&kind, &card, &own, &wanted, "gym 1").unwrap();
             assert_eq!(pass.shown.len(), wanted.len());
-            assert!(is_good(&kind, &pass, "1"));
-            assert!(is_good(&kind, &Pass::read(&pass.write()).unwrap(), "1"));
-            assert!(!is_good(&kind, &pass, "2"));
+            assert!(is_good(&kind, &pass, "gym 1"));
+            let again = Pass::read(&pass.write()).unwrap();
+            assert!(is_good(&kind, &again, "gym 1"));
+            assert!(!is_good(&kind, &pass, "gym 2"));
             assert!(!pass.write().contains("you"));
         }
     }
 
     #[test]
+    fn the_same_name_at_the_same_door_and_another_at_the_next() {
+        let (kind, card, own) = yours();
+        let visit = |door| show(&kind, &card, &own, &[], door).unwrap();
+        let (a, b, c) = (visit("gym 1"), visit("gym 2"), visit("library 3"));
+        assert!(a.name == b.name && a.name != c.name);
+        assert!(!is_good(&kind, &a, "library 1"));
+    }
+
+    #[test]
+    fn a_card_without_its_secret_is_no_use() {
+        let (kind, card, _) = yours();
+        let other = Own(random());
+        assert!(show(&kind, &card, &other, &[], "gym 1").is_err());
+        let mut request = Request::new(&kind, &other);
+        request.place += Place::generator();
+        assert!(!request.is_good(&kind));
+    }
+
+    #[test]
     fn a_change_anywhere_is_noticed() {
-        let (kind, card) = yours();
-        let good = show(&kind, &card, &["over 18"], "1");
+        let (kind, card, own) = yours();
+        let good = show(&kind, &card, &own, &["over 18"], "gym 1").unwrap();
         let bad = |change: &dyn Fn(&mut Pass)| {
             let mut pass = good.clone();
             change(&mut pass);
-            !is_good(&kind, &pass, "1")
+            !is_good(&kind, &pass, "gym 1")
         };
+        assert!(!bad(&|_| ()));
         assert!(bad(&|p| p.shown[0].1 = "over 18: no".into()));
         assert!(bad(&|p| p.shown[0].0 = 1));
-        assert!(bad(&|p| p.shown[0].0 = 3));
+        assert!(bad(&|p| p.shown[0].0 = 0));
+        assert!(bad(&|p| p.shown[0].0 = 4));
         assert!(bad(&|p| p.shown.clear()));
-        assert!(bad(&|p| p.shown.push(p.shown[0].clone())));
+        assert!(bad(&|p| p.name += Place::generator()));
         assert!(bad(&|p| p.disguise.seal += Place::generator()));
         assert!(bad(&|p| p.disguise.opened += Place::generator()));
         assert!(bad(&|p| p.disguise.pack += Place::generator()));

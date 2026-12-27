@@ -59,13 +59,29 @@ impl Kind {
         pack
     }
 
-    /// The office seals a card. Only the secret key can do this.
-    pub fn give(&self, facts: &[Number], secret: Number) -> Seal {
-        let numbers = [&[secret], facts, &[self.about]].concat();
-        let all: Vec<u8> = numbers.iter().flat_map(number_bytes).collect();
+    /// The office seals a card. Only the secret key can do this. With a
+    /// `request`, the first fact stays hidden from the office: it gets
+    /// that fact's part of the pack, and not the fact.
+    pub fn give(
+        &self,
+        request: Option<&Place>,
+        facts: &[Number],
+        secret: Number,
+    ) -> Seal {
+        let mut all = number_bytes(&secret).to_vec();
+        all.extend(request.iter().flat_map(|place| bytes(place)));
+        all.extend(facts.iter().flat_map(number_bytes));
+        all.extend(number_bytes(&self.about));
         let own_number = hash(&all, &label("H2S_"));
+
+        let pack = match request {
+            Some(place) => {
+                self.pack(&[&[Number::zero()], facts].concat()) + place
+            }
+            None => self.pack(facts),
+        };
         let undo = (secret + own_number).invert().expect("not zero");
-        Seal { place: self.pack(facts) * undo, own_number }
+        Seal { place: pack * undo, own_number }
     }
 
     /// Anybody checks a card, with the public key.
@@ -188,7 +204,7 @@ pub mod tests {
             ),
         ] {
             let (_, kind) = draft_office(count);
-            let seal = kind.give(&all[..count], secret);
+            let seal = kind.give(None, &all[..count], secret);
             let text =
                 write_place(&seal.place) + &write_number(&seal.own_number);
             assert_eq!(text, expected);
@@ -200,7 +216,7 @@ pub mod tests {
     fn a_change_anywhere_is_noticed() {
         let (secret, kind) = draft_office(3);
         let facts = &draft_facts()[..3];
-        let good = kind.give(facts, secret);
+        let good = kind.give(None, facts, secret);
         for i in 0..3 {
             let mut facts = facts.to_vec();
             facts[i] += Number::one();
@@ -215,6 +231,16 @@ pub mod tests {
         assert!(!kind.check(facts, &Seal { place, ..good }));
         let other = Kind::new(public_key(secret + secret), 3, b"");
         assert!(!other.check(facts, &good));
+    }
+
+    #[test]
+    fn a_request_gives_a_card_with_a_fact_that_the_office_never_saw() {
+        let (secret, kind) = draft_office(3);
+        let facts = draft_facts();
+        let request = kind.starts[1] * facts[0];
+        let seal = kind.give(Some(&request), &facts[1..3], secret);
+        assert!(kind.check(&facts[..3], &seal));
+        assert!(!kind.check(&[&[facts[4]], &facts[1..3]].concat(), &seal));
     }
 
     #[test]
