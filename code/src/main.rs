@@ -1,15 +1,18 @@
-//! mukhota, chapter 7: anybody can check it.
+//! mukhota, chapter 8: the card in disguise.
 
 mod board;
 mod card;
 mod group;
 mod keys;
 mod pairs;
+mod proof;
 mod ring;
+mod show;
 mod vote;
 
-use board::{Outcome, hex, load, save};
+use board::{Outcome, hex, load, save, take};
 use card::{Card, Kind};
+use show::Pass;
 use std::env;
 
 /// How many facts a card has: name, flat, over 18.
@@ -53,19 +56,46 @@ fn run(words: &[&str]) -> Outcome<()> {
             let numbers: Vec<_> =
                 facts.iter().map(|f| card::steps(f.as_bytes())).collect();
             let seal = kind()?.give(&numbers, secret);
+            // Whoever gets a card checks it before they leave the office.
+            if !kind()?.check(&numbers, &seal) {
+                return Err(
+                    "the office's two keys don't belong together".into()
+                );
+            }
             save(&format!("{name}.card"), &Card { facts, seal }.write())?;
             println!("a card for {name}, flat {flat}");
         }
-        ["gate", "check", name] => {
+        ["gate", "ask"] => {
+            let number = pairs::write_number(&pairs::random());
+            save("gate.txt", &number)?;
+            println!("the gate's number: {}", &number[..8]);
+        }
+        ["show", name] => {
             let card = Card::read(&load(&format!("{name}.card"))?)?;
-            println!("{}", card.facts.join(", "));
-            let good = kind()?.check(&card.numbers(), &card.seal);
+            let pass = show::show(&kind()?, &card, &load("gate.txt")?);
+            save("pass.txt", &pass.write())?;
+            println!("a pass, {} bytes of text", pass.write().len());
+        }
+        ["gate", "check"] => {
+            let text = load("pass.txt")?;
+            let pass = Pass::read(&text)?;
+            println!("{}", pass.facts.join(", "));
+            println!("the seal looks like {}", &seal_of(&text)[..8]);
+            let good = show::is_good(&kind()?, &pass, &take("gate.txt")?);
             println!("{}", if good { "good" } else { "not good" });
         }
         _ => println!(
-            "mukhota, a card that anybody can check. Try:\n  office key\n  \
-             office card you 12 yes\n  gate check you"
+            "mukhota, a card in disguise. Try:\n  office key\n  \
+             office card you 12 yes\n  gate ask\n  show you\n  gate check"
         ),
     }
     Ok(())
+}
+
+/// The first line below the facts of a pass: the disguised seal.
+fn seal_of(pass: &str) -> &str {
+    pass.lines()
+        .skip_while(|line| *line != "--")
+        .nth(1)
+        .unwrap_or("")
 }

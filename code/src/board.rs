@@ -18,6 +18,13 @@ pub fn load(name: &str) -> Outcome<String> {
         .map_err(|_| format!("there is no board/{name} yet"))
 }
 
+/// Read a file and take it off the board, so that it is used only once.
+pub fn take(name: &str) -> Outcome<String> {
+    let text = load(name)?;
+    fs::remove_file(format!("board/{name}")).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// Bytes as text, two letters for each byte.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
