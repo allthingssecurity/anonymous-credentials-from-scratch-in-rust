@@ -288,6 +288,14 @@ impl Own {
 }
 
 impl Pass {
+    /// The size without the text around it: 48 bytes for each place, 32
+    /// for each number, and the shown facts.
+    pub fn bytes(&self) -> usize {
+        let places = 7 + 2 * self.parts.lock.iter().count();
+        let facts: usize = self.shown.iter().map(|(_, f)| f.len()).sum();
+        48 * places + 32 * (1 + self.proof.answers.len()) + facts
+    }
+
     /// The pass as text: the shown facts, the places, and the proof.
     pub fn write(&self) -> String {
         let mut text = String::new();

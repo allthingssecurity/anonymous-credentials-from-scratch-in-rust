@@ -1,4 +1,4 @@
-//! mukhota, chapter 12: a complaint.
+//! mukhota, chapter 13: what it costs, and what is left.
 
 mod board;
 mod card;
@@ -17,6 +17,7 @@ use committee::{Lock, Signed};
 use pairs::Place;
 use show::{Office, Own, Pass, Request, Visit};
 use std::env;
+use std::time::Instant;
 
 /// How many facts a card has: own secret, card, name, flat, over 18.
 const FACTS: usize = 5;
@@ -44,6 +45,7 @@ fn office() -> Outcome<Office> {
 /// Do what the words after `cargo run -q --` say.
 fn run(words: &[&str]) -> Outcome<()> {
     match words {
+        ["measure", "pass"] => measure()?,
         ["key" | "sign" | "check" | "measure", ..]
         | ["poll" | "vote" | "count", ..] => group::run(words)?,
         ["office", "key"] => {
@@ -267,5 +269,28 @@ fn name() -> Outcome<()> {
         "written with {}",
         line.unwrap_or("a card that nobody knows")
     );
+    Ok(())
+}
+
+/// The size of a pass, and the time to make and to check one.
+fn measure() -> Outcome<()> {
+    let door = "gym 1";
+    let list = load("list.txt")?;
+    let week = list.lines().next().unwrap_or("");
+    let office = &office()?;
+    let visit = Visit { office, week, door, committee: None };
+    let start = Instant::now();
+    let mut one = pass("you", &["over 18"], door, None)?;
+    for _ in 1..100 {
+        one = pass("you", &["over 18"], door, None)?;
+    }
+    let made = start.elapsed().as_secs_f64() * 10.0;
+    let start = Instant::now();
+    if !(0..100).all(|_| show::is_good(&visit, &one)) {
+        return Err("the pass is not good".into());
+    }
+    let checked = start.elapsed().as_secs_f64() * 10.0;
+    println!("a pass: {} bytes", one.bytes());
+    println!("made in {made:.1} ms, checked in {checked:.1} ms");
     Ok(())
 }
