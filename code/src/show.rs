@@ -1,4 +1,5 @@
-//! Showing single facts at a door: BBS proofs, with a name for each door.
+//! Showing single facts at a door: BBS proofs, with a name for each door,
+//! and with a proof that the card is on this week's list.
 
 use crate::board::Outcome;
 use crate::card::{Card, Kind, Seal, steps};
@@ -16,13 +17,20 @@ pub struct Disguise {
     pub pack: Place,
 }
 
-/// What the gate receives. Each shown fact has its position on the card.
+/// What the door receives. Each shown fact has its position on the card.
 #[derive(Clone)]
 pub struct Pass {
     pub shown: Vec<(usize, String)>,
-    pub name: Place,
-    disguise: Disguise,
+    pub parts: Parts,
     proof: Proof,
+}
+
+/// The places of a pass: two disguises, and the name for this door.
+#[derive(Clone)]
+pub struct Parts {
+    card: Disguise,
+    slip: Disguise,
+    pub name: Place,
 }
 
 impl Disguise {
@@ -53,16 +61,22 @@ impl Disguise {
                 == pairing(&opened, &G2Affine::generator())
     }
 
-    /// The two claims of a pass: "I know the card below the disguise",
-    /// and "I know the hidden facts in the pack".
-    fn claims(&self, kind: &Kind, shown: &[(usize, Number)]) -> [Claim; 2] {
-        let card = vec![(0, self.seal), (1, self.pack)];
+    /// The two claims of a card: "I know the card below the disguise",
+    /// and "I know the hidden facts in the pack". `slots` says where the
+    /// secrets stand in the list: three of the disguise, then the facts.
+    fn claims(
+        &self,
+        kind: &Kind,
+        shown: &[(usize, Number)],
+        slots: &[usize],
+    ) -> [Claim; 2] {
+        let card = vec![(slots[0], self.seal), (slots[1], self.pack)];
         let mut known = kind.pack(&[]);
-        let mut parts = vec![(2, self.pack)];
+        let mut parts = vec![(slots[2], self.pack)];
         for (position, start) in kind.starts[1..].iter().enumerate() {
             match shown.iter().find(|(p, _)| *p == position) {
                 Some((_, fact)) => known += start * fact,
-                None => parts.push((parts.len() + 2, *start)),
+                None => parts.push((slots[parts.len() + 2], *start)),
             }
         }
         [
@@ -140,20 +154,42 @@ fn door_of(text: &str) -> &str {
     text.split(' ').next().unwrap_or("")
 }
 
-/// All claims of a visit. The third says: "The name for this door is made
-/// with your own secret on the card."
-fn claims(
-    kind: &Kind,
-    disguise: &Disguise,
-    shown: &[(usize, Number)],
-    name: Place,
-    door: &str,
-) -> Vec<Claim> {
-    let mut claims = Vec::from(disguise.claims(kind, shown));
-    let start = door_start(door_of(door));
-    claims.push(Claim { end: -name, parts: vec![(3, start)] });
-    claims
+/// The two kinds of cards that the office seals.
+pub struct Office {
+    pub card: Kind,
+    pub slip: Kind,
 }
+
+/// What a door knows before you come: the office's keys, this week, and
+/// what the door itself has written.
+pub struct Visit<'a> {
+    pub office: &'a Office,
+    pub week: &'a str,
+    pub door: &'a str,
+}
+
+impl Visit<'_> {
+    /// All claims of a visit. Three secrets belong to the disguise of the
+    /// card, then come the hidden facts, then three for the slip.
+    fn claims(&self, pass: &Parts, shown: &[(usize, Number)]) -> Vec<Claim> {
+        let hidden = self.office.card.starts.len() - 1 - shown.len();
+        let slots: Vec<usize> = (0..3 + hidden).collect();
+        let next = slots.len();
+        let slip = [next, next + 1, next + 2, CARD_NUMBER];
+        let week = [(1, steps(self.week.as_bytes()))];
+        let door = door_start(door_of(self.door));
+
+        let mut claims = Vec::new();
+        claims.extend(pass.card.claims(&self.office.card, shown, &slots));
+        claims.push(Claim { end: -pass.name, parts: vec![(OWN, door)] });
+        claims.extend(pass.slip.claims(&self.office.slip, &week, &slip));
+        claims
+    }
+}
+
+/// The places in the list of secrets that two claims share.
+const OWN: usize = 3;
+const CARD_NUMBER: usize = 4;
 
 /// The shown facts as numbers of steps.
 fn numbers(shown: &[(usize, String)]) -> Vec<(usize, Number)> {
@@ -164,53 +200,64 @@ fn numbers(shown: &[(usize, String)]) -> Vec<(usize, Number)> {
 }
 
 /// Show the facts whose names are in `wanted`, and hide the others. The
-/// own secret, at position 0, always stays hidden.
+/// own secret and the card's number always stay hidden.
 pub fn show(
-    kind: &Kind,
+    visit: &Visit,
     card: &Card,
+    slip: &Seal,
     own: &Own,
     wanted: &[&str],
-    door: &str,
 ) -> Outcome<Pass> {
     let facts = [vec![own.0], card.numbers()].concat();
-    if !kind.check(&facts, &card.seal) {
-        return Err("this card is not good".into());
+    let week = [facts[1], steps(visit.week.as_bytes())];
+    if !visit.office.card.check(&facts, &card.seal)
+        || !visit.office.slip.check(&week, slip)
+    {
+        return Err("this card or this slip is not good".into());
     }
     let mut shown = Vec::new();
     let mut hidden = vec![-own.0];
     for (i, fact) in card.facts.iter().enumerate() {
         let position = i + 1;
-        if wanted.contains(&fact.split(':').next().unwrap_or("")) {
+        let name = fact.split(':').next().unwrap_or("");
+        if position > 1 && wanted.contains(&name) {
             shown.push((position, fact.clone()));
         } else {
             hidden.push(-facts[position]);
         }
     }
 
-    let name = door_start(door_of(door)) * own.0;
-    let pack = kind.pack(&facts);
-    let (disguise, mut secrets) =
+    let name = door_start(door_of(visit.door)) * own.0;
+    let pack = visit.office.card.pack(&facts);
+    let (one, mut secrets) =
         Disguise::new(pack, &card.seal, random(), random());
     secrets.extend(hidden);
-    let claims = claims(kind, &disguise, &numbers(&shown), name, door);
-    let proof = prove(&claims, &secrets, |places| ask(&claims, places, door));
-    Ok(Pass { shown, name, disguise, proof })
+    let pack = visit.office.slip.pack(&week);
+    let (two, more) = Disguise::new(pack, slip, random(), random());
+    secrets.extend(more);
+
+    let parts = Parts { card: one, slip: two, name };
+    let claims = visit.claims(&parts, &numbers(&shown));
+    let ask = |places: &[Place]| ask(&claims, places, visit.door);
+    let proof = prove(&claims, &secrets, ask);
+    Ok(Pass { shown, parts, proof })
 }
 
 /// The door checks a pass, with the office's public key.
-pub fn is_good(kind: &Kind, pass: &Pass, door: &str) -> bool {
-    let facts = kind.starts.len() - 1;
+pub fn is_good(visit: &Visit, pass: &Pass) -> bool {
+    let facts = visit.office.card.starts.len() - 1;
     let in_order = pass.shown.windows(2).all(|two| two[0].0 < two[1].0);
-    let known = |p: &usize| (1..facts).contains(p);
+    let known = |p: &usize| (2..facts).contains(p);
     if !in_order || !pass.shown.iter().all(|(p, _)| known(p)) {
         return false;
     }
     let shown = numbers(&pass.shown);
-    let claims = claims(kind, &pass.disguise, &shown, pass.name, door);
-    pass.disguise.is_sealed(kind)
-        && check(&claims, 3 + facts - shown.len(), &pass.proof, |places| {
-            ask(&claims, places, door)
-        })
+    let claims = visit.claims(&pass.parts, &shown);
+    let secrets = 3 + facts - shown.len() + 3;
+    let ask = |places: &[Place]| ask(&claims, places, visit.door);
+    pass.parts.card.is_sealed(&visit.office.card)
+        && pass.parts.slip.is_sealed(&visit.office.slip)
+        && check(&claims, secrets, &pass.proof, ask)
 }
 
 impl Own {
@@ -224,16 +271,18 @@ impl Own {
 }
 
 impl Pass {
-    /// The pass as text: the shown facts, four places, and the proof.
+    /// The pass as text: the shown facts, seven places, and the proof.
     pub fn write(&self) -> String {
         let mut text = String::new();
         for (position, fact) in &self.shown {
             text += &format!("{position} {fact}\n");
         }
         text += "--\n";
-        let d = &self.disguise;
-        for place in [&self.name, &d.seal, &d.opened, &d.pack] {
-            text += &(write_place(place) + "\n");
+        text += &(write_place(&self.parts.name) + "\n");
+        for d in [&self.parts.card, &self.parts.slip] {
+            for place in [&d.seal, &d.opened, &d.pack] {
+                text += &(write_place(place) + "\n");
+            }
         }
         text + &self.proof.write()
     }
@@ -250,9 +299,12 @@ impl Pass {
         let mut lines = rest.lines();
         let mut next = || place(lines.next().unwrap_or(""));
         let name = next()?;
-        let disguise =
-            Disguise { seal: next()?, opened: next()?, pack: next()? };
-        Ok(Pass { shown, name, disguise, proof: Proof::read(lines)? })
+        let mut disguise = || {
+            let (seal, opened, pack) = (next()?, next()?, next()?);
+            Ok::<_, String>(Disguise { seal, opened, pack })
+        };
+        let parts = Parts { card: disguise()?, slip: disguise()?, name };
+        Ok(Pass { shown, parts, proof: Proof::read(lines)? })
     }
 }
 
@@ -263,17 +315,49 @@ mod tests {
     use crate::pairs::{expand, label, number_bytes, wide};
     use crate::proof::prove_with;
 
-    /// Your card, made with a request, and your own secret.
-    fn yours() -> (Kind, Card, Own) {
-        let (secret, kind) = draft_office(4);
+    /// Your card with your own secret, and a slip for each of two weeks.
+    struct Yours {
+        office: Office,
+        card: Card,
+        own: Own,
+        slips: [Seal; 2],
+    }
+
+    fn yours() -> Yours {
+        let (secret, _) = draft_office(1);
+        let key = crate::card::public_key(secret);
+        let office = Office {
+            card: Kind::new(key, 5, b"card"),
+            slip: Kind::new(key, 2, b"slip"),
+        };
         let own = Own(random());
-        let request = Request::new(&kind, &own);
-        assert!(request.is_good(&kind));
-        let facts = ["name: you", "flat: 12", "over 18: yes"].map(String::from);
+        let request = Request::new(&office.card, &own);
+        assert!(request.is_good(&office.card));
+        let facts = ["card: 77", "name: you", "flat: 12", "over 18: yes"];
+        let facts = facts.map(String::from).to_vec();
         let numbers: Vec<Number> =
             facts.iter().map(|f| steps(f.as_bytes())).collect();
-        let seal = kind.give(Some(&request.place), &numbers, secret);
-        (kind, Card { facts: facts.to_vec(), seal }, own)
+        let seal = office.card.give(Some(&request.place), &numbers, secret);
+        let slips = ["week 1", "week 2"].map(|week| {
+            let facts = [numbers[0], steps(week.as_bytes())];
+            office.slip.give(None, &facts, secret)
+        });
+        Yours { office, card: Card { facts, seal }, own, slips }
+    }
+
+    impl Yours {
+        fn visit<'a>(&'a self, week: &'a str, door: &'a str) -> Visit<'a> {
+            Visit { office: &self.office, week, door }
+        }
+
+        fn show(&self, door: &str, wanted: &[&str]) -> Pass {
+            let visit = self.visit("week 1", door);
+            show(&visit, &self.card, &self.slips[0], &self.own, wanted).unwrap()
+        }
+
+        fn lets_in(&self, door: &str, pass: &Pass) -> bool {
+            is_good(&self.visit("week 1", door), pass)
+        }
     }
 
     /// The question, as the draft makes it (3.7.5).
@@ -333,7 +417,8 @@ mod tests {
             let (d, mut secrets) =
                 Disguise::new(kind.pack(facts), &seal, random[0], random[1]);
             secrets.extend(hidden.map(|p| -facts[p]));
-            let claims = d.claims(&kind, &open);
+            let slots: Vec<usize> = (0..secrets.len()).collect();
+            let claims = d.claims(&kind, &open, &slots);
             let asks =
                 |places: &[Place]| draft_ask(&kind, &open, &d, places, &gate);
             let proof = prove_with(&claims, &secrets, &random[2..], asks);
@@ -352,57 +437,91 @@ mod tests {
 
     #[test]
     fn a_pass_shows_one_fact_and_no_other() {
-        let (kind, card, own) = yours();
+        let you = yours();
         for wanted in [vec![], vec!["over 18"], vec!["flat", "over 18"]] {
-            let pass = show(&kind, &card, &own, &wanted, "gym 1").unwrap();
+            let pass = you.show("gym 1", &wanted);
             assert_eq!(pass.shown.len(), wanted.len());
-            assert!(is_good(&kind, &pass, "gym 1"));
-            let again = Pass::read(&pass.write()).unwrap();
-            assert!(is_good(&kind, &again, "gym 1"));
-            assert!(!is_good(&kind, &pass, "gym 2"));
+            assert!(you.lets_in("gym 1", &pass));
+            assert!(you.lets_in("gym 1", &Pass::read(&pass.write()).unwrap()));
+            assert!(!you.lets_in("gym 2", &pass));
             assert!(!pass.write().contains("you"));
         }
+        assert!(you.show("gym 1", &["card"]).shown.is_empty());
     }
 
     #[test]
     fn the_same_name_at_the_same_door_and_another_at_the_next() {
-        let (kind, card, own) = yours();
-        let visit = |door| show(&kind, &card, &own, &[], door).unwrap();
+        let you = yours();
+        let visit = |door| you.show(door, &[]);
         let (a, b, c) = (visit("gym 1"), visit("gym 2"), visit("library 3"));
-        assert!(a.name == b.name && a.name != c.name);
-        assert!(!is_good(&kind, &a, "library 1"));
+        assert!(a.parts.name == b.parts.name && a.parts.name != c.parts.name);
+        assert!(!you.lets_in("library 1", &a));
+    }
+
+    #[test]
+    fn a_pass_needs_the_slip_of_this_week_and_of_this_card() {
+        let you = yours();
+        let next = you.visit("week 2", "gym 1");
+        assert!(!is_good(&next, &you.show("gym 1", &[])));
+        let try_with = |visit: &Visit, slip: &Seal| {
+            show(visit, &you.card, slip, &you.own, &[])
+        };
+        assert!(try_with(&next, &you.slips[0]).is_err());
+        let pass = try_with(&next, &you.slips[1]).unwrap();
+        assert!(is_good(&next, &pass));
+
+        // The slip of another card, put into a pass of yours.
+        let (secret, _) = draft_office(1);
+        let facts = [steps(b"card: 78"), steps(b"week 1")];
+        let other = you.office.slip.give(None, &facts, secret);
+        let visit = you.visit("week 1", "gym 1");
+        assert!(try_with(&visit, &other).is_err());
+        let mut pass = you.show("gym 1", &[]);
+        let pack = you.office.slip.pack(&facts);
+        pass.parts.slip = Disguise::new(pack, &other, random(), random()).0;
+        assert!(!you.lets_in("gym 1", &pass));
     }
 
     #[test]
     fn a_card_without_its_secret_is_no_use() {
-        let (kind, card, _) = yours();
+        let you = yours();
+        let visit = you.visit("week 1", "gym 1");
         let other = Own(random());
-        assert!(show(&kind, &card, &other, &[], "gym 1").is_err());
-        let mut request = Request::new(&kind, &other);
+        assert!(show(&visit, &you.card, &you.slips[0], &other, &[]).is_err());
+        let mut request = Request::new(&you.office.card, &other);
         request.place += Place::generator();
-        assert!(!request.is_good(&kind));
+        assert!(!request.is_good(&you.office.card));
     }
 
     #[test]
     fn a_change_anywhere_is_noticed() {
-        let (kind, card, own) = yours();
-        let good = show(&kind, &card, &own, &["over 18"], "gym 1").unwrap();
+        let you = yours();
+        let good = you.show("gym 1", &["over 18"]);
         let bad = |change: &dyn Fn(&mut Pass)| {
             let mut pass = good.clone();
             change(&mut pass);
-            !is_good(&kind, &pass, "gym 1")
+            !you.lets_in("gym 1", &pass)
         };
         assert!(!bad(&|_| ()));
         assert!(bad(&|p| p.shown[0].1 = "over 18: no".into()));
-        assert!(bad(&|p| p.shown[0].0 = 1));
-        assert!(bad(&|p| p.shown[0].0 = 0));
-        assert!(bad(&|p| p.shown[0].0 = 4));
+        for position in [0, 1, 2, 3, 5] {
+            assert!(bad(&|p| p.shown[0].0 = position));
+        }
         assert!(bad(&|p| p.shown.clear()));
-        assert!(bad(&|p| p.name += Place::generator()));
-        assert!(bad(&|p| p.disguise.seal += Place::generator()));
-        assert!(bad(&|p| p.disguise.opened += Place::generator()));
-        assert!(bad(&|p| p.disguise.pack += Place::generator()));
-        assert!(bad(&|p| p.disguise.seal = Place::identity()));
+        let more = Place::generator();
+        assert!(bad(&|p| p.parts.name += more));
+        for which in [0, 1] {
+            let change = |change: &dyn Fn(&mut Disguise)| {
+                bad(&|p| {
+                    let parts = [&mut p.parts.card, &mut p.parts.slip];
+                    change(parts.into_iter().nth(which).unwrap())
+                })
+            };
+            assert!(change(&|d| d.seal += more));
+            assert!(change(&|d| d.opened += more));
+            assert!(change(&|d| d.pack += more));
+            assert!(change(&|d| d.seal = Place::identity()));
+        }
         assert!(bad(&|p| p.proof.question += Number::one()));
         for i in 0..good.proof.answers.len() {
             assert!(bad(&|p| p.proof.answers[i] += Number::one()));

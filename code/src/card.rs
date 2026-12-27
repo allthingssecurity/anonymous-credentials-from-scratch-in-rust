@@ -34,6 +34,18 @@ pub fn steps(fact: &[u8]) -> Number {
     hash(fact, &label("MAP_MSG_TO_SCALAR_AS_HASH_"))
 }
 
+impl Seal {
+    /// The seal as text: the place, and the card's own number.
+    pub fn write(&self) -> String {
+        write_place(&self.place) + " " + &write_number(&self.own_number)
+    }
+
+    pub fn read(text: &str) -> Outcome<Seal> {
+        let (a, b) = text.split_once(' ').ok_or("not a seal")?;
+        Ok(Seal { place: place(a)?, own_number: number(b)? })
+    }
+}
+
 impl Kind {
     /// `facts` is how many facts such a card has. `name` tells kinds of
     /// cards apart.
