@@ -35,69 +35,98 @@ pub fn place(public_key: u64, question: u64, answer: u64) -> u64 {
     walk(START, answer) * walk(public_key, question) % CLOCK
 }
 
-/// Sign: go to a random place, let the note ask, and answer.
-pub fn sign(note: &str, secret_key: u64, start: u64) -> (u64, u64) {
-    let question = question(note, walk(START, start));
-    (question, answer(secret_key, question, start))
-}
-
 /// The answer is the start, less the secret key times the question.
 pub fn answer(secret_key: u64, question: u64, start: u64) -> u64 {
     let back = secret_key * question % ROUND;
     (start + ROUND - back) % ROUND
 }
 
-/// Check a signature: does the place ask the same question?
-pub fn check(note: &str, key: u64, signature: (u64, u64)) -> bool {
-    let (asked, answer) = signature;
-    question(note, place(key, asked, answer)) == asked
+/// A ring signature: the question for the first person, and one answer
+/// for each person.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signature {
+    pub first: u64,
+    pub answers: Vec<u64>,
+}
+
+/// Sign as the person at place `me` in the ring. `picked` has an answer
+/// for everybody. The one at place `me` is not used.
+pub fn sign(
+    note: &str,
+    ring: &[u64],
+    me: usize,
+    secret_key: u64,
+    start: u64,
+    picked: &[u64],
+) -> Signature {
+    let mut answers = picked.to_vec();
+    let mut questions = vec![0; ring.len()];
+
+    let mut here = walk(START, start);
+    for step in 1..=ring.len() {
+        let next = (me + step) % ring.len();
+        questions[next] = question(note, here);
+        if next != me {
+            here = place(ring[next], questions[next], answers[next]);
+        }
+    }
+
+    answers[me] = answer(secret_key, questions[me], start);
+    Signature { first: questions[0], answers }
+}
+
+/// Check a ring signature: go round once and see if the chain closes.
+pub fn check(note: &str, ring: &[u64], signature: &Signature) -> bool {
+    let mut asked = signature.first;
+    for (key, answer) in ring.iter().zip(&signature.answers) {
+        let place = place(*key, asked, *answer);
+        println!("question {asked}, answer {answer}: place {place}");
+        asked = question(note, place);
+    }
+    println!("the last place asks {asked}");
+    asked == signature.first
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_walk_visits_23_places_and_comes_back() {
-        let mut places: Vec<u64> =
-            (0..ROUND).map(|steps| walk(START, steps)).collect();
-        assert_eq!(walk(START, ROUND), 1);
-        places.sort();
-        places.dedup();
-        assert_eq!(places.len(), 23);
+    const RING: [u64; 3] = [21, 8, 17];
+
+    fn ours() -> Signature {
+        Signature { first: 7, answers: vec![9, 2, 11] }
     }
 
     #[test]
-    fn the_numbers_of_the_chapter() {
-        assert_eq!(walk(START, 6), 17);
-        assert_eq!(sign("Faked", 6, 4), (7, 8));
-        assert!(check("Faked", 17, (7, 8)));
-        assert_eq!(place(21, 7, 9), 3);
-        assert!(!check("Faked", 21, (7, 9)));
+    fn all_three_can_make_the_same_signature() {
+        assert_eq!(sign("Faked", &RING, 2, 6, 4, &[9, 2, 0]), ours());
+        assert_eq!(sign("Faked", &RING, 0, 8, 19, &[0, 2, 11]), ours());
+        assert_eq!(sign("Faked", &RING, 1, 3, 21, &[9, 0, 11]), ours());
     }
 
     #[test]
-    fn every_signature_passes() {
-        for secret in 1..ROUND {
-            let key = walk(START, secret);
-            for start in 0..ROUND {
-                assert!(check("Faked", key, sign("Faked", secret, start)));
+    fn only_one_answer_of_yours_closes_the_chain() {
+        for answer in 0..ROUND {
+            let mut s = ours();
+            s.answers[2] = answer;
+            assert_eq!(check("Faked", &RING, &s), answer == 11);
+        }
+    }
+
+    #[test]
+    fn every_signature_of_yours_passes() {
+        for start in 0..ROUND {
+            for a in 0..ROUND {
+                for b in 0..ROUND {
+                    let s = sign("Faked", &RING, 2, 6, start, &[a, b, 0]);
+                    assert!(check("Faked", &RING, &s));
+                }
             }
         }
     }
 
     #[test]
-    fn for_the_question_7_only_the_answer_8_passes() {
-        for answer in 0..ROUND {
-            assert_eq!(check("Faked", 17, (7, answer)), answer == 8);
-        }
-    }
-
-    #[test]
-    fn the_same_start_twice_gives_the_secret_away() {
-        let (q1, a1) = sign("Faked", 6, 4);
-        let (q2, a2) = sign("Faked!", 6, 4);
-        assert_eq!((q1, a1, q2, a2), (7, 8, 8, 2));
-        assert_eq!((a1 - a2) / (q2 - q1), 6);
+    fn another_note_does_not_fit() {
+        assert!(!check("Joke", &RING, &ours()));
     }
 }
